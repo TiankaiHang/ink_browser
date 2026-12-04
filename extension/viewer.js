@@ -1,7 +1,8 @@
-import { getDocument, GlobalWorkerOptions, TextLayer, PasswordResponses } from "./vendor/pdf.mjs";
+import { AnnotationType, getDocument, getPdfFilenameFromUrl, GlobalWorkerOptions, TextLayer, PasswordResponses } from "./vendor/pdf.mjs";
 import { readSettings, saveSettings, applyMaterial, THEMES, sourceFromViewer, pdfSource, isExcluded } from "./settings.js";
 import { createPaperPattern } from "./paper.js";
 import { attachPdfZoom, clampScale, anchoredScroll } from "./zoom.js";
+import { HIGHLIGHT_COLOR, highlightAnnotation, highlightBoxes, notePopup, selectedHighlights } from "./pdf-notes.js";
 
 GlobalWorkerOptions.workerSrc = new URL("./vendor/pdf.worker.mjs", import.meta.url).href;
 const $ = id => document.getElementById(id);
@@ -16,6 +17,7 @@ let zoom = "fit";
 let raw = false;
 let source = sourceFromViewer(location);
 let filename = "document.pdf";
+let saving = null;
 let queue = Promise.resolve();
 let passwordCallback;
 const tasks = new Set();
@@ -24,6 +26,16 @@ let statusTimer;
 let zoomFrame;
 let zoomAnchor;
 const pageDimensions = new Map();
+const viewports = new WeakMap();
+const existingHighlights = new WeakMap();
+const addedHighlights = new Map();
+const highlightActions = $("highlight-actions");
+let highlightId = 0;
+let highlighterActive = false;
+let highlightContext;
+let selectionFrame;
+let selectionPointer;
+let noteDraft;
 
 function status(message, temporary = false) {
   clearTimeout(statusTimer);
@@ -38,7 +50,8 @@ function paint() {
   $("original").setAttribute("aria-pressed", String(raw));
 }
 function setControls(enabled) {
-  for (const id of ["page-number", "next", "previous", "zoom", "zoom-in", "zoom-out", "original", "download"]) $(id).disabled = !enabled;
+  for (const id of ["page-number", "next", "previous", "zoom", "zoom-in", "zoom-out", "original", "highlight"]) $(id).disabled = !enabled;
+  $("download").disabled = !enabled || saving === pdf;
   if (enabled) {
     $("previous").disabled = currentPage === 1;
     $("next").disabled = currentPage === pdf.numPages;
@@ -48,6 +61,10 @@ function cancelRender() {
   generation++;
   observer?.disconnect();
   visible.clear();
+  cancelAnimationFrame(selectionFrame);
+  selectionFrame = null;
+  endSelectionPointer();
+  hideHighlightActions();
   for (const task of tasks) task.cancel();
   tasks.clear();
   queue = Promise.resolve();
@@ -63,8 +80,8 @@ function pageSize(node, viewport) {
   node.style.width = `${viewport.width}px`;
   node.style.height = `${viewport.height}px`;
   node.style.setProperty("--scale-factor", viewport.scale);
-  node.style.setProperty("--total-scale-factor", viewport.scale);
   node.style.setProperty("--user-unit", viewport.userUnit || 1);
+  node.style.setProperty("--total-scale-factor", "calc(var(--scale-factor) * var(--user-unit))");
 }
 function placeholder(node) {
   node.replaceChildren();
@@ -74,12 +91,54 @@ function placeholder(node) {
   node.append(label);
   delete node.dataset.rendered;
 }
+function updateHighlights(node) {
+  const viewport = viewports.get(node);
+  if (!viewport || !node.dataset.rendered) return;
+  node.querySelectorAll(".pdf-highlights").forEach(layer => layer.remove());
+  const marks = document.createElement("div");
+  marks.className = "pdf-highlights marks";
+  marks.setAttribute("aria-hidden", "true");
+  const notes = document.createElement("div");
+  notes.className = "pdf-highlights notes";
+  const pageIndex = Number(node.dataset.page) - 1;
+  function draw(annotation, contents, id) {
+    const boxes = highlightBoxes(annotation, viewport);
+    if (!boxes.length) return;
+    if (id || darkEnabled()) {
+      const color = annotation.color || HIGHLIGHT_COLOR;
+      for (const { x, y, width, height } of boxes) {
+        const mark = document.createElement("div");
+        mark.className = "pdf-highlight";
+        if (id) mark.dataset.highlightId = id;
+        Object.assign(mark.style, { left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px`, backgroundColor: `rgba(${color.join(",")}, .34)` });
+        marks.append(mark);
+      }
+    }
+    if (!contents) return;
+    const first = boxes[0];
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "pdf-note";
+    button.textContent = "▤";
+    button.title = id ? "编辑高亮笔记" : "查看笔记";
+    button.setAttribute("aria-label", button.title);
+    button.style.left = `${Math.max(0, Math.min(viewport.width - 18, first.x + first.width + 3))}px`;
+    button.style.top = `${Math.max(0, Math.min(viewport.height - 18, first.y - 14))}px`;
+    button.addEventListener("click", () => showNote({ id, annotation, contents, readOnly: !id }));
+    notes.append(button);
+  }
+  for (const annotation of existingHighlights.get(node) || []) draw(annotation, annotation.contentsObj?.str);
+  for (const [id, annotation] of addedHighlights.get(pageIndex) || []) draw(annotation, annotation.popup?.contents, id);
+  if (marks.childElementCount) node.append(marks);
+  if (notes.childElementCount) node.append(notes);
+}
 async function renderPage(node, epoch) {
   if (epoch !== generation || !visible.has(node) || node.dataset.rendered) return;
   const activePdf = pdf;
   const page = await activePdf.getPage(Number(node.dataset.page));
   if (epoch !== generation) return;
   const viewport = viewportFor(page);
+  viewports.set(node, viewport);
   pageSize(node, viewport);
   // Bound memory per canvas even on high-DPI screens or unusually large pages.
   const ratio = Math.min(devicePixelRatio || 1, 2, Math.sqrt(8_000_000 / (viewport.width * viewport.height)));
@@ -105,17 +164,24 @@ async function renderPage(node, epoch) {
   node.replaceChildren(canvas);
   node.dataset.rendered = "true";
   const text = await page.getTextContent();
-  if (epoch !== generation || !visible.has(node)) return;
-  if (!text.items.some(item => item.str?.trim())) {
-    if (dark) status("此页可能是扫描图片：已保留原色，扫描文字无法与图片分开改色。", true);
-    return;
+  if (epoch !== generation || canvas.parentNode !== node) return;
+  if (text.items.some(item => item.str?.trim())) {
+    const container = document.createElement("div");
+    container.className = "textLayer";
+    node.append(container);
+    const textLayer = new TextLayer({ textContentSource: text, container, viewport });
+    tasks.add(textLayer);
+    try { await textLayer.render(); } finally { tasks.delete(textLayer); }
+    const end = document.createElement("div");
+    end.className = "endOfContent";
+    container.append(end);
+  } else if (dark) {
+    status("此页可能是扫描图片：已保留原色，扫描文字无法与图片分开改色。", true);
   }
-  const container = document.createElement("div");
-  container.className = "textLayer";
-  node.append(container);
-  const textLayer = new TextLayer({ textContentSource: text, container, viewport });
-  tasks.add(textLayer);
-  try { await textLayer.render(); } finally { tasks.delete(textLayer); }
+  const annotations = await page.getAnnotations({ intent: "display" });
+  if (epoch !== generation || canvas.parentNode !== node) return;
+  existingHighlights.set(node, annotations.filter(annotation => annotation.annotationType === AnnotationType.HIGHLIGHT));
+  updateHighlights(node);
 }
 function enqueue(node, epoch) {
   queue = queue.catch(() => {}).then(() => renderPage(node, epoch)).catch(error => {
@@ -175,20 +241,24 @@ async function layout(keepPage = true, anchor = null) {
     }
   } else if (keepPage) jump(currentPage);
 }
+function readingTop() { return document.querySelector(".toolbar").offsetHeight + 22; }
 function jump(number) {
   currentPage = Math.max(1, Math.min(pdf?.numPages || 1, Number(number) || 1));
   const node = $("pages").children[currentPage - 1];
-  if (node) window.scrollTo({ top: node.getBoundingClientRect().top + scrollY - 90, behavior: "instant" });
+  if (node) window.scrollTo({ top: node.getBoundingClientRect().top + scrollY - readingTop(), behavior: "instant" });
   $("page-number").value = currentPage;
   if (pdf) setControls(true);
   if (source) history.replaceState(null, "", `${location.pathname}${location.search}#page=${currentPage}`);
 }
 let scrollFrame;
 window.addEventListener("scroll", () => {
+  hideHighlightActions();
   if (scrollFrame || !pdf) return;
   scrollFrame = requestAnimationFrame(() => {
     scrollFrame = null;
-    const near = [...visible].filter(node => node.getBoundingClientRect().bottom > 95).sort((a, b) => Number(a.dataset.page) - Number(b.dataset.page))[0];
+    if (!pdf) return;
+    const top = readingTop() + 5;
+    const near = [...visible].filter(node => node.getBoundingClientRect().bottom > top).sort((a, b) => Number(a.dataset.page) - Number(b.dataset.page))[0];
     if (near) currentPage = Number(near.dataset.page);
     $("page-number").value = currentPage;
     setControls(true);
@@ -202,18 +272,19 @@ async function open(input, name) {
   zoomFrame = null;
   zoomAnchor = null;
   pageDimensions.clear();
+  addedHighlights.clear();
+  setHighlighter(false);
+  $("note-dialog").close();
+  pdf = null;
   setControls(false);
   await loading?.destroy();
   if (ticket !== documentGeneration) return;
-  pdf = null;
   $("pages").replaceChildren();
   $("pages").hidden = true;
   $("welcome").hidden = false;
   $("password-dialog").close();
   $("progress").style.width = "0";
-  filename = name || "document.pdf";
-  $("doc-title").textContent = filename;
-  document.title = `${filename} · 墨阅`;
+  setFilename(name);
   status("正在打开 PDF…");
   const parameters = {
     cMapUrl: new URL("./vendor/cmaps/", import.meta.url).href,
@@ -246,6 +317,11 @@ async function open(input, name) {
     $("password-dialog").close();
     setControls(true);
     status("");
+    if (typeof input === "string") {
+      pdf.getMetadata().then(({ contentDispositionFilename }) => {
+        if (ticket === documentGeneration && contentDispositionFilename) setFilename(contentDispositionFilename);
+      }).catch(() => {});
+    }
     await layout();
   } catch (error) {
     if (ticket !== documentGeneration) return;
@@ -255,7 +331,15 @@ async function open(input, name) {
   }
 }
 function fileName(url) {
-  try { return decodeURIComponent(new URL(url).pathname.split("/").pop()) || "document.pdf"; } catch { return "document.pdf"; }
+  let fallback;
+  try { fallback = decodeURIComponent(new URL(url).pathname.split("/").pop()); } catch {}
+  return getPdfFilenameFromUrl(url, fallback || "document.pdf");
+}
+function setFilename(name) {
+  filename = name?.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim().replace(/\.+$/, "") || "document.pdf";
+  if (!/\.pdf$/i.test(filename)) filename += ".pdf";
+  $("doc-title").textContent = filename;
+  document.title = `${filename} · 墨阅`;
 }
 async function openFile(file) {
   if (!file) return;
@@ -292,7 +376,7 @@ function currentScale() {
 }
 function captureZoomAnchor(point) {
   const clientX = point?.clientX ?? innerWidth / 2;
-  const clientY = Math.max(90, point?.clientY ?? innerHeight / 2);
+  const clientY = Math.max(readingTop(), point?.clientY ?? innerHeight / 2);
   const nodes = [...$("pages").children];
   const node = nodes.find(node => { const rect = node.getBoundingClientRect(); return rect.top <= clientY && rect.bottom >= clientY; }) || nodes[currentPage - 1];
   if (!node) return null;
@@ -312,7 +396,7 @@ function requestZoom(scale, point) {
   });
 }
 attachPdfZoom(window, {
-  isEnabled: event => Boolean(pdf && !$("password-dialog").open && !event.target?.closest?.("input,textarea,select,[contenteditable=true]")),
+  isEnabled: event => Boolean(pdf && !$("password-dialog").open && !$("note-dialog").open && !event.target?.closest?.("input,textarea,select,[contenteditable=true]")),
   getScale: currentScale,
   onZoom: requestZoom,
   onFit: () => { zoom = "fit"; layout(); }
@@ -329,14 +413,208 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local" || !changes.settings) return;
   readSettings().then(value => { settings = value; paint(); return layout(); }).catch(error => status(error.message));
 });
-$("download").addEventListener("click", async () => {
-  try {
-    const url = URL.createObjectURL(new Blob([await pdf.getData()], { type: "application/pdf" }));
-    const link = document.createElement("a");
-    link.href = url; link.download = filename; link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
-  } catch (error) { status(`下载失败：${error.message}`); }
+function showNote(draft) {
+  noteDraft = draft;
+  $("note-title").textContent = draft.readOnly ? "PDF 笔记" : draft.contents ? "编辑笔记" : "添加笔记";
+  $("note-text").value = draft.contents || "";
+  $("note-text").readOnly = Boolean(draft.readOnly);
+  $("note-text").required = !draft.id && !draft.readOnly;
+  $("note-text").setCustomValidity("");
+  $("apply-note").hidden = Boolean(draft.readOnly);
+  $("close-note").textContent = draft.readOnly ? "关闭" : "取消";
+  $("note-dialog").showModal();
+}
+function hideHighlightActions() {
+  highlightActions.hidden = true;
+  highlightContext = null;
+}
+function showHighlightActions(context, anchor, backward = false) {
+  const toolbarBottom = $("progress").getBoundingClientRect().bottom;
+  if (anchor.bottom < toolbarBottom || anchor.top > innerHeight) {
+    hideHighlightActions();
+    return;
+  }
+  highlightContext = context;
+  $("quick-highlight").hidden = Boolean(context.id);
+  $("quick-delete").hidden = !context.id;
+  $("quick-note").textContent = context.contents ? "编辑笔记" : "添加笔记";
+  highlightActions.hidden = false;
+  const { offsetWidth: width, offsetHeight: height } = highlightActions;
+  const horizontal = backward ? anchor.left : anchor.right;
+  const left = Math.max(8, Math.min(horizontal - width / 2, document.documentElement.clientWidth - width - 8));
+  const above = anchor.top - height - 8;
+  const below = anchor.bottom + 8;
+  const bottomLimit = innerHeight - height - 8;
+  const top = (backward || below > bottomLimit) && above >= toolbarBottom + 8 ? above : Math.min(below, bottomLimit);
+  highlightActions.style.left = `${left}px`;
+  highlightActions.style.top = `${top}px`;
+}
+function setHighlighter(active) {
+  highlighterActive = active;
+  $("highlight").setAttribute("aria-pressed", String(active));
+  $("pages").classList.toggle("highlighter-active", active);
+  hideHighlightActions();
+}
+function refreshSelection(commit = false) {
+  if (!pdf || selectionPointer || $("note-dialog").open || $("password-dialog").open) return;
+  const selection = document.getSelection();
+  const highlights = selectedHighlights(selection, visible, viewports);
+  if (!highlights.length) {
+    if (highlightContext?.highlights) hideHighlightActions();
+    return;
+  }
+  if (commit && highlighterActive) {
+    addHighlights(highlights);
+    hideHighlightActions();
+    selection.removeAllRanges();
+    return;
+  }
+  const range = selection.getRangeAt(0);
+  const backward = selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset;
+  showHighlightActions({ highlights }, backward ? highlights[0].firstRect : highlights.at(-1).lastRect, backward);
+}
+function scheduleSelectionRefresh(commit = false) {
+  if (selectionFrame && !commit) return;
+  cancelAnimationFrame(selectionFrame);
+  selectionFrame = requestAnimationFrame(() => {
+    selectionFrame = null;
+    refreshSelection(commit);
+  });
+}
+document.addEventListener("pointerdown", event => {
+  if (highlightActions.contains(event.target)) return;
+  hideHighlightActions();
+  if (event.button !== 0 || !event.isPrimary) return;
+  const layer = event.target.closest("#pages .textLayer");
+  if (!layer) return;
+  selectionPointer = { id: event.pointerId, layer };
+  layer.classList.add("selecting");
 });
+function endSelectionPointer() {
+  selectionPointer?.layer.classList.remove("selecting");
+  selectionPointer = null;
+}
+window.addEventListener("pointerup", event => {
+  if (selectionPointer?.id !== event.pointerId) return;
+  endSelectionPointer();
+  scheduleSelectionRefresh(event.pointerType !== "touch");
+});
+window.addEventListener("pointercancel", event => {
+  if (selectionPointer?.id !== event.pointerId) return;
+  endSelectionPointer();
+  scheduleSelectionRefresh();
+});
+window.addEventListener("blur", () => {
+  endSelectionPointer();
+  hideHighlightActions();
+});
+document.addEventListener("selectionchange", () => {
+  if (!selectionPointer) scheduleSelectionRefresh();
+});
+$("pages").addEventListener("click", event => {
+  if (event.detail !== 1 || !document.getSelection().isCollapsed || event.target.closest("button")) return;
+  const node = event.target.closest(".pdf-page");
+  if (!node) return;
+  // The marks leave pointer events to the text layer so a new selection can start on a highlight.
+  for (const mark of [...node.querySelectorAll("[data-highlight-id]")].reverse()) {
+    const rect = mark.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) continue;
+    const id = mark.dataset.highlightId;
+    const annotation = addedHighlights.get(Number(node.dataset.page) - 1)?.get(id);
+    if (!annotation) continue;
+    showHighlightActions({ id, annotation, contents: annotation.popup?.contents }, rect);
+    break;
+  }
+});
+$("highlight").addEventListener("click", () => setHighlighter(!highlighterActive));
+highlightActions.addEventListener("mousedown", event => event.preventDefault());
+$("quick-highlight").addEventListener("click", () => {
+  if (!highlightContext?.highlights) return;
+  addHighlights(highlightContext.highlights);
+  hideHighlightActions();
+  document.getSelection().removeAllRanges();
+});
+$("quick-note").addEventListener("click", () => {
+  if (!highlightContext) return;
+  const draft = highlightContext;
+  hideHighlightActions();
+  document.getSelection().removeAllRanges();
+  showNote(draft);
+});
+$("close-note").addEventListener("click", () => $("note-dialog").close());
+$("note-dialog").addEventListener("close", () => {
+  if (!$("note-dialog").open) noteDraft = null;
+});
+$("note-text").addEventListener("input", event => event.target.setCustomValidity(""));
+$("note-form").addEventListener("submit", event => {
+  event.preventDefault();
+  if (!pdf || !noteDraft || noteDraft.readOnly) return;
+  const contents = $("note-text").value.trim();
+  if (noteDraft.id) {
+    const { id, annotation } = noteDraft;
+    pdf.annotationStorage.setValue(id, { popup: notePopup(annotation.rect, contents) });
+    updatePageHighlights(annotation.pageIndex);
+  } else {
+    if (!contents) {
+      $("note-text").setCustomValidity("请输入笔记内容。");
+      $("note-text").reportValidity();
+      return;
+    }
+    addHighlights(noteDraft.highlights, contents);
+  }
+  $("note-dialog").close();
+  status("已记录，点击「保存 PDF」将高亮和笔记写入文件。", true);
+});
+function addHighlights(highlights, contents) {
+  for (const highlight of highlights) {
+    const { pageIndex } = highlight;
+    const annotation = highlightAnnotation(highlight, contents);
+    // Match the editor storage key prefix recognized by the bundled PDF.js worker.
+    const id = `pdfjs_internal_editor_${++highlightId}`;
+    const pageHighlights = addedHighlights.get(pageIndex) || new Map();
+    pageHighlights.set(id, annotation);
+    addedHighlights.set(pageIndex, pageHighlights);
+    pdf.annotationStorage.setValue(id, annotation);
+    updatePageHighlights(pageIndex);
+  }
+}
+function updatePageHighlights(pageIndex) {
+  const node = $("pages").children[pageIndex];
+  if (node) updateHighlights(node);
+}
+$("quick-delete").addEventListener("click", () => {
+  if (!pdf || !highlightContext?.id) return;
+  const { id, annotation: { pageIndex } } = highlightContext;
+  addedHighlights.get(pageIndex).delete(id);
+  pdf.annotationStorage.remove(id);
+  updatePageHighlights(pageIndex);
+  hideHighlightActions();
+});
+async function downloadPdf() {
+  const activePdf = pdf;
+  if (!activePdf || activePdf === saving) return;
+  saving = activePdf;
+  $("download").disabled = true;
+  try {
+    const data = await (activePdf.annotationStorage.size ? activePdf.saveDocument() : activePdf.getData());
+    if (activePdf !== pdf) return;
+    const url = URL.createObjectURL(new Blob([data], { type: "application/pdf" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    status(`已发送到浏览器下载：${filename}`, true);
+  } catch (error) {
+    if (activePdf === pdf) status(`PDF 保存失败：${error.message}`);
+  } finally {
+    if (saving === activePdf) saving = null;
+    if (activePdf === pdf) $("download").disabled = false;
+  }
+}
+$("download").addEventListener("click", downloadPdf);
 $("password-form").addEventListener("submit", event => {
   event.preventDefault();
   const password = $("password").value;
@@ -366,7 +644,23 @@ window.addEventListener("drop", event => {
   else status("请选择 PDF 文件。");
 });
 window.addEventListener("keydown", event => {
-  if (!pdf || event.target.matches("input,textarea,select") || $("password-dialog").open) return;
+  if (!pdf || $("password-dialog").open || $("note-dialog").open) return;
+  if (event.key === "Escape" && (highlighterActive || highlightContext)) {
+    event.preventDefault();
+    setHighlighter(false);
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "s") {
+    event.preventDefault();
+    downloadPdf();
+    return;
+  }
+  if (event.key === "Tab" && !event.shiftKey && highlightContext && !event.target.closest("button,input,textarea,select,a")) {
+    event.preventDefault();
+    highlightActions.querySelector("button:not([hidden])").focus({ preventScroll: true });
+    return;
+  }
+  if (event.target.matches("input,textarea,select") || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || !document.getSelection().isCollapsed) return;
   if (event.key === "ArrowLeft") jump(currentPage - 1);
   if (event.key === "ArrowRight") jump(currentPage + 1);
 });

@@ -14,6 +14,22 @@ const executablePath = process.env.BROWSER_PATH || "/Applications/Microsoft Edge
 const profile = await mkdtemp(path.join(tmpdir(), "ink-browser-test-"));
 await mkdir("artifacts/browser", { recursive: true });
 const errors = [];
+async function dragText(reader, text, firstOffset, lastOffset) {
+  const [start, end] = await text.evaluate((span, offsets) => {
+    const range = document.createRange();
+    return offsets.map((offset, index) => {
+      range.setStart(span.firstChild, offset);
+      range.setEnd(span.firstChild, offset + 1);
+      const rect = range.getBoundingClientRect();
+      return { x: index ? rect.right - 0.1 : rect.left + 0.1, y: (rect.top + rect.bottom) / 2 };
+    });
+  }, [firstOffset, lastOffset]);
+  await reader.mouse.move(start.x, start.y);
+  await reader.mouse.down();
+  await reader.mouse.move(end.x, end.y, { steps: 10 });
+  await reader.mouse.up();
+  return { x: (start.x + end.x) / 2, y: (start.y + end.y) / 2 };
+}
 async function waitForRules(worker, predicate) {
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
@@ -66,6 +82,9 @@ try {
   await reader.waitForSelector('.pdf-page[data-rendered="true"] canvas');
   assert.equal(await reader.locator("#page-total").textContent(),"3");
   assert.ok(reader.url().includes("second=a%26b"),"signed/query URL preserved");
+  const [originalDownload] = await Promise.all([reader.waitForEvent("download"), reader.keyboard.press("Control+s")]);
+  assert.equal(originalDownload.suggestedFilename(), "download.pdf");
+  assert.deepEqual(await readFile(await originalDownload.path()), pdf);
   await reader.screenshot({path:"artifacts/browser/pdf-paper.png"});
   await reader.selectOption("#material","frost");
   await reader.waitForFunction(()=>document.documentElement.dataset.material==="frost");
@@ -106,6 +125,40 @@ try {
   assert.ok(Math.abs(anchorAfter.y-anchorBefore.y)<.005);
   await local.keyboard.press("Control+0");
   await local.waitForFunction(()=>document.getElementById("zoom").textContent==="适宽");
+  const firstPage = local.locator('.pdf-page[data-page="1"]');
+  const headline = firstPage.locator(".textLayer").getByText("Ink: quieter reading.", { exact: true });
+  const point = await dragText(local, headline, 5, 11);
+  assert.equal(await local.evaluate(() => document.getSelection().toString()), "quieter");
+  await local.locator("#quick-highlight").click();
+  await firstPage.locator(".pdf-highlight").waitFor();
+  assert.equal(await local.locator("#note-dialog").isVisible(), false, "highlight commits without opening the note dialog");
+  await local.mouse.click(point.x, point.y);
+  await local.locator("#quick-note").click();
+  const note = "测试高亮笔记";
+  await local.locator("#note-text").fill(note);
+  await local.locator("#apply-note").click();
+  await firstPage.locator(".pdf-note").waitFor();
+  await local.locator("#highlight").click();
+  assert.equal(await local.locator("#highlight").getAttribute("aria-pressed"), "true");
+  const secondLine = firstPage.locator(".textLayer").getByText("Text changes. Images keep their colors.", { exact: true });
+  const secondPoint = await dragText(local, secondLine, 0, 11);
+  await firstPage.locator(".pdf-highlight").nth(1).waitFor();
+  assert.equal(await local.locator("#highlight-actions").isVisible(), false, "continuous highlighting needs only a drag");
+  await local.keyboard.press("Escape");
+  assert.equal(await local.locator("#highlight").getAttribute("aria-pressed"), "false");
+  await local.mouse.click(secondPoint.x, secondPoint.y);
+  await local.locator("#quick-delete").click();
+  assert.equal(await firstPage.locator(".pdf-highlight").count(), 1);
+  await local.locator("#zoom-in").click();
+  await local.locator('.pdf-page[data-page="1"] .pdf-note').waitFor();
+  const [annotatedDownload] = await Promise.all([local.waitForEvent("download"), local.locator("#download").click()]);
+  assert.equal(annotatedDownload.suggestedFilename(), "local-document.pdf");
+  const annotated = await readFile(await annotatedDownload.path());
+  assert.equal(annotated.subarray(0, 5).toString(), "%PDF-");
+  await local.locator("#file-input").setInputFiles({name:"saved.pdf",mimeType:"application/pdf",buffer:annotated});
+  await local.getByRole("button", { name: "查看笔记" }).click();
+  assert.equal(await local.locator("#note-text").inputValue(), note);
+  await local.locator("#close-note").click();
   const fixture=await readFile("tests/fixtures/feishu-drive.html","utf8");
   await context.route("https://ink-fixture.feishu.cn/drive/**",route=>route.fulfill({status:200,contentType:"text/html",headers:{"Content-Security-Policy":"default-src 'self'; script-src 'nonce-ink-fixture'; style-src 'unsafe-inline'; img-src data:"},body:fixture}));
   const feishu=await context.newPage();

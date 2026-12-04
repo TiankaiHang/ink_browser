@@ -5,7 +5,7 @@
     <button id="previous" title="上一页" aria-label="上一页" disabled>‹</button><label class="page-count"><input id="page-number" type="number" min="1" value="1" aria-label="页码" disabled> / <span id="page-total">—</span></label><button id="next" title="下一页" aria-label="下一页" disabled>›</button><span class="divider"></span>
     <button id="zoom-out" aria-label="缩小" title="缩小（Ctrl／⌘ + 滚轮）" disabled>−</button><button id="zoom" title="点击适应宽度 · Ctrl／⌘ + 0" disabled>适宽</button><button id="zoom-in" aria-label="放大" title="放大（Ctrl／⌘ + 滚轮）" disabled>＋</button><span class="divider"></span>
     <select id="material" aria-label="阅读材质"><option value="black">纯黑</option><option value="frost">磨砂</option><option value="paper">纸张</option></select>
-    <button id="original" aria-pressed="false" disabled>查看原色</button><button id="download" disabled>下载</button><button id="open-file">打开文件</button>
+    <button id="original" aria-pressed="false" disabled>查看原色</button><button id="highlight" aria-pressed="false" title="连续高亮 · 拖过文字即可标记，Esc 退出" disabled>荧光笔</button><button id="download" title="保存 PDF（Ctrl／⌘ + S）" disabled>保存 PDF</button><button id="open-file">打开文件</button>
   </nav></header>
   <div class="progress-track" aria-hidden="true"><div id="progress" class="progress-bar"></div></div>
   <main class="reader-main">
@@ -16,8 +16,12 @@
     </section>
     <section id="pages" class="pdf-pages" aria-label="PDF 页面" hidden></section>
   </main>
+  <div id="highlight-actions" class="highlight-actions" role="group" aria-label="高亮快捷操作" hidden>
+    <button id="quick-highlight" type="button">高亮</button><button id="quick-note" type="button">添加笔记</button><button id="quick-delete" type="button">删除高亮</button>
+  </div>
   <div id="status" class="reader-status" role="status" aria-live="polite"></div>
   <input id="file-input" type="file" accept="application/pdf,.pdf" hidden>
   <dialog id="password-dialog"><form id="password-form"><h2>这份 PDF 需要密码</h2><p id="password-message">密码只用于在本机解锁这份文件。</p><input id="password" type="password" aria-label="PDF 密码" required autocomplete="off"><div class="actions"><button id="cancel-password" type="button">取消</button><button type="submit">解锁</button></div></form></dialog>
+  <dialog id="note-dialog" aria-labelledby="note-title"><form id="note-form"><h2 id="note-title">添加笔记</h2><textarea id="note-text" aria-label="笔记内容" rows="4" autofocus></textarea><div class="actions"><button id="close-note" type="button">取消</button><button id="apply-note" type="submit">保存笔记</button></div></form></dialog>
   <script type="module" src="viewer.js"></script>
 </body></html>
